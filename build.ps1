@@ -51,6 +51,8 @@ try {
     $flags = @(
         '-target', 'x86_64-w64-mingw32', '-std=c++20', '-static', '-O2'
         '-DUNICODE', '-D_UNICODE', '-DWINVER=0x0A00', '-D_WIN32_WINNT=0x0A00'
+        # Keep local C++/WinRT header paths and build timestamps out of the release.
+        '-DWINRT_NO_SOURCE_LOCATION', '-Wl,--no-insert-timestamp'
         '-Wall', '-Wno-pragma-pack', '-municode', '-mwindows', '-s'
     )
     $libraries = @(

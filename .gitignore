@@ -1,0 +1,25 @@
+# Generated application and intermediate objects
+/build/
+*.exe
+*.dll
+*.obj
+*.o
+*.pdb
+*.res
+*.zip
+__pycache__/
+*.pyc
+
+# Local settings, logs, test data and editor state
+*.ini
+*.log
+*.lnk
+*.bmp
+*.tmp
+*.bak
+GX-Test-*/
+.vs/
+.vscode/
+.idea/
+.env
+.env.*

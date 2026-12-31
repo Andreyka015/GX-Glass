@@ -14,6 +14,8 @@
 #include <thread>
 #include <condition_variable>
 #include <atomic>
+#include <chrono>
+#include <cstring>
 
 namespace {
 using namespace Gdiplus;
@@ -24,11 +26,19 @@ struct Box {
     RECT r{};
     Kind kind{};
     bool chosen{};
+    bool tabStrip{};
 };
-struct Layout { std::vector<Box> boxes; RECT page{}; };
+struct Layout { std::vector<Box> boxes; RECT page{},bar{}; bool partial{}; };
 using Result=std::shared_ptr<Layout>;
 struct Request { HWND op; RECT frame; unsigned id; };
-struct Work { Request req{}; bool queued{}; Result result; };
+using Clock=std::chrono::steady_clock;
+using namespace std::chrono_literals;
+struct Work {
+    Request req{};
+    bool queued{},editing{};
+    Result result;
+    Clock::time_point next{},until{};
+};
 struct Queue {
     std::mutex guard;
     std::condition_variable signal;
@@ -38,17 +48,61 @@ struct Queue {
 std::shared_ptr<Queue> service;
 HANDLE worker{};
 unsigned serial{};
+struct Surface {
+    HDC dc=CreateCompatibleDC(nullptr);
+    HBITMAP bitmap{};
+    HGDIOBJ original{};
+    void* pixels{};
+    Surface(int w,int h){
+        if(!dc)return;
+        BITMAPINFO bi{};bi.bmiHeader={40,w,-h,1,32,BI_RGB};
+        bitmap=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&pixels,nullptr,0);
+        if(bitmap)original=SelectObject(dc,bitmap);
+    }
+    ~Surface(){
+        if(original)SelectObject(dc,original);
+        if(bitmap)DeleteObject(bitmap);
+        if(dc)DeleteDC(dc);
+    }
+};
 struct View {
     unsigned id{};
     HWND op{};
     int width{},height{},hot{-1},strength{-1};
+    POINT origin{};
     bool down{},active{},dirty{};
     ULONGLONG last{};
     Result data;
+    std::unique_ptr<Surface> surface;
+    ULONGLONG painted{};
 };
 std::map<HWND,View> windows;
 int width(RECT r){return r.right-r.left;}
 int height(RECT r){return r.bottom-r.top;}
+
+// During a GX resize, UIA reports moving tab origins but can retain the
+// previous widths for several frames. The neighbouring origin is the
+// maximum safe right edge, even for the wider selected tab and the + button.
+void fitTabs(Layout& l){
+    auto first=std::stable_partition(l.boxes.begin(),l.boxes.end(),[](auto& b){return !b.tabStrip;});
+    std::stable_sort(first,l.boxes.end(),[](auto& a,auto& b){return a.r.left<b.r.left;});
+    for(auto i=first;i!=l.boxes.end();++i){
+        RECT r=i->r;
+        if(!IsRectEmpty(&l.bar))IntersectRect(&i->r,&r,&l.bar);
+        auto next=i+1;
+        if(next==l.boxes.end()||next->r.top>=r.bottom||next->r.bottom<=r.top)continue;
+        const LONG gap=next->r.left-i->r.right;
+        // On close, the cached width can instead be too small. Follow
+        // the adjacent origin only inside an expanding row of normal tabs.
+        // Leave pinned tabs, group separators and the add button alone.
+        bool expanding=l.partial&&i->kind==Tab&&next->kind==Tab&&
+            width(r)>height(r)*2&&r.top==next->r.top&&r.bottom==next->r.bottom&&
+            gap>2&&gap<=std::min(width(r)/4,height(r)+height(r)/3)&&
+            next->r.left<l.bar.right;
+        if(gap<0||expanding)i->r.right=next->r.left;
+    }
+    std::erase_if(l.boxes,[](auto& b){return width(b.r)<8||height(b.r)<8;});
+}
 
 RECT viewport(HWND op){
     RECT largest{};
@@ -68,6 +122,15 @@ struct Reader {
     ComPtr<IUIAutomationCondition> yes;
     Queue& q;
     int budget{};
+    struct StripCache {
+        Element bar;
+        RECT frame{};
+        Layout fixed;
+    };
+    // Keep references on this COM thread. A background window's layout
+    // pass must not evict the foreground strip in the middle of a resize.
+    std::map<unsigned,StripCache> strips;
+    Element bar;
     bool init(){
         if(FAILED(CoCreateInstance(__uuidof(CUIAutomation8),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&u)))||
            FAILED(u->get_ControlViewWalker(&walker))||FAILED(u->CreateTrueCondition(&yes))||
@@ -85,7 +148,7 @@ struct Reader {
         std::wstring s=n?n:L"";SysFreeString(n);return s;
     }
     // Never descend into the page, popups or the browser's own web views.
-    void visit(IUIAutomationElement* e,Layout& out,int depth=0){
+    void visit(IUIAutomationElement* e,Layout& out,int depth=0,bool strip=false){
         if(depth>19||!e||budget<=0||q.stop)return;
         ComPtr<IUIAutomationElementArray> children;
         if(FAILED(e->FindAllBuildCache(TreeScope_Children,yes.Get(),cache.Get(),&children))||!children)return;
@@ -98,6 +161,11 @@ struct Reader {
             if(s==L"PageContainerViewGx"||s==L"ContentsWebView"||s==L"WebView"||
                s==L"Chrome_RenderWidgetHostHWND"||s==L"InfoBarContainerView")continue;
             RECT r{};c->get_CachedBoundingRectangle(&r);
+            if(s==L"TabBarGx"){
+                bar=c;out.bar=r;
+                visit(c.Get(),out,depth+1,true);
+                continue;
+            }
             Kind kind{};
             if(s==L"TabViewGx")kind=Tab;
             else if(s==L"AddressBarViewGx")kind=Address;
@@ -107,7 +175,7 @@ struct Reader {
                 if(type==UIA_GroupControlTypeId||type==UIA_PaneControlTypeId||
                    type==UIA_TabControlTypeId||type==UIA_ToolBarControlTypeId||
                    type==UIA_CustomControlTypeId||type==UIA_ListControlTypeId)
-                    visit(c.Get(),out,depth+1);
+                    visit(c.Get(),out,depth+1,strip);
                 continue;
             }
             RECT cross{};
@@ -117,12 +185,39 @@ struct Reader {
                 VARIANT v{};c->GetCachedPropertyValue(UIA_SelectionItemIsSelectedPropertyId,&v);
                 selected=v.vt==VT_BOOL&&v.boolVal;VariantClear(&v);
             }
-            out.boxes.push_back({r,kind,selected});
+            out.boxes.push_back({r,kind,selected,strip||kind==Tab});
         }
     }
-    Result read(Request job){
+    Result finish(Request job,Result out){
+        if(!out->partial&&bar){
+            auto& cacheEntry=strips[job.id];
+            cacheEntry.frame=job.frame;
+            cacheEntry.bar=std::move(bar);
+            cacheEntry.fixed=*out;
+            std::erase_if(cacheEntry.fixed.boxes,[](auto& b){return b.tabStrip;});
+        }
+        fitTabs(*out);
+        for(auto& b:out->boxes)OffsetRect(&b.r,-job.frame.left,-job.frame.top);
+        OffsetRect(&out->page,-job.frame.left,-job.frame.top);
+        OffsetRect(&out->bar,-job.frame.left,-job.frame.top);
+        return out;
+    }
+    Result read(Request job,bool fast){
         HWND op=job.op;
         auto out=std::make_shared<Layout>();
+        auto it=strips.find(job.id);
+        if(fast&&it!=strips.end()&&EqualRect(&job.frame,&it->second.frame)){
+            auto& cached=it->second;
+            *out=cached.fixed;
+            budget=512;
+            visit(cached.bar.Get(),*out,0,true);
+            if(out->boxes.size()>cached.fixed.boxes.size()){
+                out->partial=true;
+                return finish(job,out);
+            }
+            *out={};
+        }
+        bar.Reset();
         auto frame=job.frame;out->page=viewport(op);
         if(IsRectEmpty(&out->page)||out->page.top-frame.top<28||IsIconic(op))return out;
         // The live wallpaper can hide descendants from root traversal.
@@ -135,20 +230,16 @@ struct Reader {
             for(int depth=0;e&&depth<16&&!q.stop;++depth){
                 auto name=cls(e.Get(),false);
                 if(name==L"WindowDecoratorGx"){
-                    budget=240;visit(e.Get(),*out);
-                    for(auto& b:out->boxes)OffsetRect(&b.r,-frame.left,-frame.top);
-                    OffsetRect(&out->page,-frame.left,-frame.top);
-                    return out;
+                    budget=640;visit(e.Get(),*out);
+                    return finish(job,out);
                 }
                 if(name==L"Chrome_WidgetWin_1"||name==L"PageContainerViewGx")break;
                 Element next;walker->GetParentElement(e.Get(),&next);e=std::move(next);
             }
         }
         Element root;u->ElementFromHandle(op,&root);
-        if(root){budget=240;visit(root.Get(),*out);}
-        for(auto& b:out->boxes)OffsetRect(&b.r,-frame.left,-frame.top);
-        OffsetRect(&out->page,-frame.left,-frame.top);
-        return out;
+        if(root){budget=640;visit(root.Get(),*out);}
+        return finish(job,out);
     }
 };
 
@@ -161,31 +252,52 @@ DWORD WINAPI run(void* state){
         if(reader.init()){
             std::unique_lock lock(q.guard);
             while(!q.stop){
-                auto it=std::find_if(q.jobs.begin(),q.jobs.end(),[](auto& kv){return kv.second.queued;});
+                auto wake=Clock::time_point::max();
+                auto it=q.jobs.end();
+                for(auto j=q.jobs.begin();j!=q.jobs.end();++j){
+                    auto& work=j->second;
+                    if(work.queued&&!work.editing&&work.next<wake){wake=work.next;it=j;}
+                }
                 if(it==q.jobs.end()){q.signal.wait(lock);continue;}
-                auto hwnd=it->first;auto job=it->second.req;it->second.queued=false;
+                auto now=Clock::now();
+                if(wake>now){q.signal.wait_until(lock,wake);continue;}
+                auto hwnd=it->first;auto& w=it->second;auto job=w.req;
+                bool fast=now<w.until;
+                // One full read after motion ends. Never poll UIA at idle.
+                w.queued=fast;
+                w.next=now+15ms;
+                std::vector<unsigned> live;
+                if(!fast)for(auto& [key,work]:q.jobs)live.push_back(work.req.id);
                 lock.unlock();
-                auto result=reader.read(job);
+                if(!fast)std::erase_if(reader.strips,[&](auto& kv){
+                    return std::find(live.begin(),live.end(),kv.first)==live.end();
+                });
+                auto result=reader.read(job,fast);
                 lock.lock();
                 auto target=q.jobs.find(hwnd);
-                if(target!=q.jobs.end()&&target->second.req.id==job.id)target->second.result=result;
+                if(target!=q.jobs.end()&&target->second.req.id==job.id&&!target->second.editing&&!result->boxes.empty()){
+                    target->second.result=result;
+                    LinesReady(job.op,hwnd);
+                }
             }
         }
     }catch(...){}
     CoUninitialize();return 0;
 }
 
-bool draw(HWND overlay,RECT frame,const View& v) {
+bool draw(HWND overlay,RECT frame,View& v,bool tabsOnly) {
     int w=v.width,h=v.height;
     if(w<1||h<1||1LL*w*h>40000000LL)return false;
-    auto dc=CreateCompatibleDC(nullptr);
-    BITMAPINFO bi{};bi.bmiHeader={40,w,-h,1,32,BI_RGB};
-    void* pixels{};
-    auto bm=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&pixels,nullptr,0);
-    if(!bm){DeleteDC(dc);return false;}
-    auto old=SelectObject(dc,bm);
+    if(!v.surface){v.surface=std::make_unique<Surface>(w,h);tabsOnly=false;}
+    auto& surface=*v.surface;
+    if(!surface.original){v.surface.reset();return false;}
+    auto pixels=static_cast<BYTE*>(surface.pixels);
+    RECT dirty{0,0,w,h};
+    if(tabsOnly)dirty.bottom=std::clamp<LONG>(v.data->bar.bottom+3,1,h);
+    std::memset(pixels,0,size_t(w)*4*dirty.bottom);
+    v.painted=GetTickCount64();
     if(v.data&&!v.data->boxes.empty()){
-        Bitmap canvas(w,h,4*w,PixelFormat32bppPARGB,(BYTE*)pixels);
+        Bitmap canvas(w,dirty.bottom,4*w,PixelFormat32bppPARGB,pixels);
         Graphics g(&canvas);g.SetSmoothingMode(SmoothingModeAntiAlias);
         auto p=v.data->page;
         g.ExcludeClip(Rect(p.left,p.top,width(p),height(p)));
@@ -193,6 +305,7 @@ bool draw(HWND overlay,RECT frame,const View& v) {
         int i=-1;
         for(auto& b:v.data->boxes){
             ++i;
+            if(b.r.top>=dirty.bottom)continue;
             bool hot=i==v.hot;
             float f=v.strength/100.f*(v.active?1:.8f);
             float a=hot?(v.down?255:234):b.chosen?194:b.kind==Button?83:b.kind==Caption?108:142;
@@ -214,9 +327,34 @@ bool draw(HWND overlay,RECT frame,const View& v) {
     }
     SIZE size{w,h};POINT at{frame.left,frame.top},origin{};
     BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-    bool ok=UpdateLayeredWindow(overlay,nullptr,&at,&size,dc,&origin,0,&blend,ULW_ALPHA);
-    SelectObject(dc,old);DeleteObject(bm);DeleteDC(dc);return ok;
+    UPDATELAYEREDWINDOWINFO info{sizeof(info),nullptr,&at,&size,surface.dc,&origin,0,&blend,ULW_ALPHA,&dirty};
+    return UpdateLayeredWindowIndirect(overlay,&info)!=FALSE;
 }
+}
+void LinesEditing(HWND overlay,bool editing){
+    if(!service)return;
+    std::lock_guard lock(service->guard);
+    auto it=service->jobs.find(overlay);
+    if(it==service->jobs.end()||it->second.editing==editing)return;
+    auto& w=it->second;
+    w.editing=editing;
+    w.result.reset();
+    w.until={};
+    w.queued=!editing;
+    // Reuse the last known geometry during editing. Give GX time to
+    // replace its renderer before asking it for a fresh control tree.
+    if(!editing)w.next=Clock::now()+260ms;
+    service->signal.notify_one();
+}
+void LinesMotion(HWND overlay){
+    if(!service)return;
+    std::lock_guard lock(service->guard);
+    auto it=service->jobs.find(overlay);
+    if(it==service->jobs.end()||!it->second.req.op||it->second.editing)return;
+    auto& w=it->second;
+    w.until=Clock::now()+360ms;
+    w.queued=true;
+    service->signal.notify_one();
 }
 void LinesRefresh(HWND opera, HWND overlay, RECT frame, int level, bool layoutChanged){
     if(!service){
@@ -229,20 +367,30 @@ void LinesRefresh(HWND opera, HWND overlay, RECT frame, int level, bool layoutCh
     bool active=GetForegroundWindow()==opera;
     bool resized=v.width!=width(frame)||v.height!=height(frame)||v.op!=opera;
     if(resized){v={};v.op=opera;v.id=++serial;v.width=width(frame);v.height=height(frame);}
-    v.dirty|=resized||layoutChanged||(!v.active&&active);
+    else if(v.origin.x!=frame.left||v.origin.y!=frame.top){
+        v.id=++serial;v.dirty=true;v.last=0;
+    }
+    v.origin={frame.left,frame.top};
+    v.dirty|=resized||(layoutChanged&&active)||(!v.active&&active);
     bool repaint=resized||level!=v.strength||active!=v.active;
+    bool tabsOnly=false;
     {
         std::lock_guard lock(service->guard);
         auto& work=service->jobs[overlay];
         if(work.result&&work.req.id==v.id){
             auto next=std::move(work.result);
             auto& prev=v.data;
-            if(!prev||prev->boxes.size()!=next->boxes.size()||
+            if(!prev||!EqualRect(&prev->page,&next->page)||prev->boxes.size()!=next->boxes.size()||
                !std::equal(prev->boxes.begin(),prev->boxes.end(),next->boxes.begin(),[](auto& a,auto& b){
                    return a.kind==b.kind&&a.chosen==b.chosen&&EqualRect(&a.r,&b.r);
-               })){v.data=next;repaint=true;}
+               })){
+                tabsOnly=!repaint&&prev&&next->partial&&!IsRectEmpty(&next->bar)&&
+                         EqualRect(&prev->bar,&next->bar)&&EqualRect(&prev->page,&next->page);
+                v.data=next;repaint=true;
+            }
         }
-        if(v.dirty&&(!v.last||now-v.last>=185)){
+        if(v.dirty&&(!v.last||now-v.last>=90)){
+            if(work.req.id!=v.id){bool editing=work.editing;work={};work.editing=editing;}
             work.req={opera,frame,v.id};work.queued=true;v.dirty=false;v.last=now;service->signal.notify_one();
         }
     }
@@ -252,10 +400,11 @@ void LinesRefresh(HWND opera, HWND overlay, RECT frame, int level, bool layoutCh
         int i=0;for(auto& b:v.data->boxes){if(PtInRect(&b.r,pos)){hot=i;break;}++i;}
     }
     bool down=hot>=0&&(GetAsyncKeyState(VK_LBUTTON)&0x8000);
-    repaint|=hot!=v.hot||down!=v.down;
+    if(hot!=v.hot||down!=v.down){repaint=true;tabsOnly=false;}
     v.hot=hot;v.down=down;v.active=active;v.strength=level;
-    if(repaint){if(!draw(overlay,frame,v))v.strength=-1;}
+    if(repaint){if(!draw(overlay,frame,v,tabsOnly))v.strength=-1;}
     else {
+        if(now>=v.painted+500)v.surface.reset();
         RECT current{};GetWindowRect(overlay,&current);
         if(current.left!=frame.left||current.top!=frame.top)
             SetWindowPos(overlay,nullptr,frame.left,frame.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);

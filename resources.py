@@ -75,18 +75,18 @@ def version_block(name, data=b"", children=(), text=False):
 def version_info():
     strings = {
         "FileDescription": "GX Glass — прозрачный режим для Opera GX",
-        "FileVersion": "1.0.0.0",
+        "FileVersion": "1.1.0.0",
         "InternalName": "GXGlass",
         "OriginalFilename": "GX Glass.exe",
         "ProductName": "GX Glass",
-        "ProductVersion": "1.0",
+        "ProductVersion": "1.1",
     }
     entries = [version_block(k, wide(v), text=True) for k, v in strings.items()]
     table = version_block("041904B0", children=entries, text=True)
     info = version_block("StringFileInfo", children=[table], text=True)
     translation = version_block("Translation", pack("<HH", 1049, 1200))
     var = version_block("VarFileInfo", children=[translation], text=True)
-    fixed = pack("<13I", 0xFEEF04BD, 65536, 65536, 0, 65536, 0, 63, 0, 0x40004, 1, 0, 0, 0)
+    fixed = pack("<13I", 0xFEEF04BD, 65536, 65537, 0, 65537, 0, 63, 0, 0x40004, 1, 0, 0, 0)
     return version_block("VS_VERSION_INFO", fixed, [info, var])
 
 

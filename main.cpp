@@ -26,7 +26,7 @@ Options options;
 constexpr auto kProp=L"GXGlass.LWA.Owner.6A64B4C0";
 constexpr auto kLayer=L"GXGlass.Layer.6A64B4C0";
 constexpr auto kApp=L"GXGlass.Service.6A64B4C0";
-constexpr UINT WM_TRAY=WM_APP+10,WM_REFRESH=WM_APP+11,WM_PANEL=WM_APP+12,WM_QUITGX=WM_APP+13,WM_ENABLEGX=WM_APP+14;
+constexpr UINT WM_TRAY=WM_APP+10,WM_REFRESH=WM_APP+11,WM_PANEL=WM_APP+12,WM_QUITGX=WM_APP+13,WM_ENABLEGX=WM_APP+14,WM_LINES=WM_APP+15;
 HWND service;
 HINSTANCE inst;
 fs::path settingsFile,exe;
@@ -158,6 +158,7 @@ struct Glass {
     Layers layers;
     bool popup=false,nt=false,attached=false,blurError=false;
     RECT frame={},page={};Options last{};
+    ULONGLONG missingSince{};
     int opacity=-1;
     Glass(HWND win,bool menu):h(win),pid(pidOf(win)),popup(menu){}
     void dropLines(){if(lines){LinesDrop(lines);DestroyWindow(lines);lines=nullptr;}}
@@ -227,6 +228,31 @@ map<HWND,unique_ptr<Glass>> windows;
 map<HWND,ULONGLONG> popupSince;
 map<DWORD,bool> cache;
 struct Candidate {HWND h;DWORD pid;bool popup;RECT frame;};
+// The address dropdown is a separate owned window. Its top row is a
+// cutout for the *owner's* live editor. A backdrop on this window covers
+// the caret and text. Recognize it before attaching any layers, including
+// while the dropdown's WebView is still hidden or changing height.
+bool toolbarDropdown(const Candidate& popup){
+    HWND parent=GetWindow(popup.h,GW_OWNER);
+    if(!parent||pidOf(parent)!=popup.pid||!isWidget(parent))return false;
+    RECT frame=bounds(parent),view=viewBounds(parent,frame);
+    RECT r=popup.frame;
+    int dpi=GetDpiForWindow(parent);
+    int row=MulDiv(48,dpi,96);
+    int top=r.top-frame.top;
+    int limit=IsRectEmpty(&view)?3*row:view.top;
+    if(top < -row || top>limit+row/4 ||
+       r.right<=frame.left || r.left>=frame.right)return false;
+    // Keep side panels (including Easy Setup) eligible for glass.
+    bool spansBar=(GetWindowLongW(popup.h,GWL_EXSTYLE)&WS_EX_NOACTIVATE) &&
+        Width(r)>=Width(frame)/3 &&
+        r.left>frame.left+row/2 && r.right<frame.right-row/2;
+    HWND child=FindWindowExW(popup.h,nullptr,L"Chrome_RenderWidgetHostHWND",nullptr);
+    RECT web{};
+    bool editorGap=child&&GetWindowRect(child,&web)&&web.top>=r.top+row/3&&
+                   web.top<=r.top+2*row&&Width(web)>=Width(r)*3/4;
+    return spansBar||editorGap;
+}
 BOOL CALLBACK findGX(HWND h,LPARAM context){
     if(!IsWindowVisible(h)||!isWidget(h))return TRUE;
     DWORD pid=pidOf(h);
@@ -257,7 +283,14 @@ void refresh(bool layout){
     if(cache.size()>64)cache.clear();
     EnumWindows(findGX,(LPARAM)&found);
     set<DWORD> normal;
-    for(auto& e:found)if(!e.popup)normal.insert(e.pid);
+    set<HWND> nativePopups,editing;
+    for(auto& e:found){
+        if(!e.popup)normal.insert(e.pid);
+        else if(toolbarDropdown(e)){
+            nativePopups.insert(e.h);
+            editing.insert(GetWindow(e.h,GW_OWNER));
+        }
+    }
     mainCount=0;
     set<HWND> valid;
     set<HWND> visiblePopups;
@@ -267,6 +300,7 @@ void refresh(bool layout){
         HWND h=e.h;
         if(!normal.count(e.pid))continue;
         if(e.popup){
+            if(nativePopups.count(h))continue;
             // GX animates some popups by moving a WebView in from outside
             // its parent. Changing WS_EX_LAYERED mid-transition can strand
             // it offscreen. Wait until the initial animation has settled.
@@ -281,8 +315,28 @@ void refresh(bool layout){
         if(e.popup&&Quick::matches(h,e.frame))quick=h;
         if(!e.popup)mainCount++;
         if(!options.enabled)continue;
+        if(!e.popup){
+            auto it=windows.find(h);
+            if(it!=windows.end()&&it->second->lines)
+                LinesEditing(it->second->lines,editing.count(h)!=0);
+        }
         RECT v=viewBounds(h,e.frame);
-        if(!e.popup&&IsRectEmpty(&v))continue;
+        if(!e.popup&&IsRectEmpty(&v)){
+            // Navigation and tab changes hide the old renderer before the
+            // new one is shown. Toggling WS_EX_LAYERED in this gap can
+            // reset the Chromium surface mid-navigation.
+            auto it=windows.find(h);
+            if(it!=windows.end() && it->second->pid==e.pid && !it->second->popup){
+                auto& win=*it->second;
+                auto now=GetTickCount64();
+                if(!win.missingSince)win.missingSince=now;
+                if(now-win.missingSince<650 && EqualRect(&e.frame,&win.frame)){
+                    valid.insert(h);
+                    SetTimer(service,6,40,nullptr);
+                }
+            }
+            continue;
+        }
         if(!e.popup&&v.top<2&&Height(v)>=Height(e.frame)-6)continue;
         if(e.popup){
             // Short-lived browser menus are also independent top-level
@@ -293,6 +347,7 @@ void refresh(bool layout){
         bool nt=!e.popup&&options.start&&startPage(h);
         auto& handle=windows[h];
         if(!handle||handle->pid!=e.pid||handle->popup!=e.popup)handle=make_unique<Glass>(h,e.popup);
+        handle->missingSince=0;
         if(handle->refresh(e.frame,v,nt,layout)){
             valid.insert(h);fallback|=handle->layers.fallback;blurError|=handle->blurError;
         }else error=true;
@@ -317,8 +372,21 @@ void SettingsChanged(){
     enqueue();SetTimer(service,3,200,nullptr);
     if(PanelHandle())InvalidateRect(PanelHandle(),nullptr,FALSE);
 }
+void LinesReady(HWND opera,HWND overlay){
+    PostMessageW(service,WM_LINES,(WPARAM)opera,(LPARAM)overlay);
+}
 void CALLBACK events(HWINEVENTHOOK,DWORD event,HWND h,LONG obj,LONG child,DWORD,DWORD){
-    if(!running||!h||obj!=OBJID_WINDOW||child!=CHILDID_SELF)return;
+    if(!running||!h)return;
+    if(obj==OBJID_CLIENT){
+        // Only browser chrome, never document accessibility events.
+        if(event==EVENT_OBJECT_REORDER||event==EVENT_OBJECT_SELECTION||
+           (event==EVENT_OBJECT_LOCATIONCHANGE&&child!=CHILDID_SELF)){
+            auto it=windows.find(h);
+            if(it!=windows.end()&&it->second->lines)LinesMotion(it->second->lines);
+        }
+        return;
+    }
+    if(obj!=OBJID_WINDOW||child!=CHILDID_SELF)return;
     bool known=windows.count(h);
     if(event==EVENT_SYSTEM_FOREGROUND){enqueue(true);return;}
     if(event==EVENT_OBJECT_DESTROY){
@@ -354,8 +422,13 @@ void popupMenu(){
 LRESULT CALLBACK proc(HWND h,UINT m,WPARAM a,LPARAM b){
     if(taskbarCreated&&m==taskbarCreated){notify();return 0;}
     switch(m){
+    case WM_LINES:{
+        auto it=windows.find((HWND)a);
+        if(it!=windows.end() && it->second->lines==(HWND)b && !IsIconic((HWND)a))
+            LinesRefresh((HWND)a,(HWND)b,it->second->frame,options.outlines,false);
+        return 0;}
     case WM_TIMER:
-        if(a==5){KillTimer(h,5);enqueue();}
+        if(a==5||a==6){KillTimer(h,a);enqueue();}
         else if(a==4){KillTimer(h,4);PostMessageW(h,WM_REFRESH,0,0);}
         else if(a==3){KillTimer(h,3);saveOptions();}
         else if(a==2){
@@ -426,7 +499,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     hotkey=RegisterHotKey(service,1,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'G');
     notify();
     vector<HWINEVENTHOOK> hooks;
-    for(auto event:{EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MOVESIZEEND,EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND,EVENT_OBJECT_DESTROY,EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_NAMECHANGE})
+    for(auto event:{EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MOVESIZEEND,EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND,EVENT_OBJECT_DESTROY,EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_NAMECHANGE,EVENT_OBJECT_REORDER,EVENT_OBJECT_SELECTION})
         hooks.push_back(SetWinEventHook(event,event,0,events,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS));
     SetTimer(service,1,950,nullptr);SetTimer(service,2,80,nullptr);
     if(!silent)PanelShow();

@@ -87,8 +87,10 @@ struct Layers {
             s.release();return true;
         }
         bool changed=!EqualRect(&r,&s.rect);
-        bool fresh=!s.id||s.type!=type||(useMatrix&&changed);
-        if(!changed&&!fresh&&s.lite==light&&std::abs(s.amount-protect)<.0001f)return true;
+        // The thumbnail belongs to the browser HWND, not the current tab.
+        // A Speed Dial -> website transition only changes the color matrix.
+        bool fresh=!s.id||s.type<0||(useMatrix&&changed);
+        if(!changed&&!fresh&&s.type==type&&s.lite==light&&std::abs(s.amount-protect)<.0001f)return true;
         if(fresh){
             if(s.region)root->RemoveVisual(s.region.Get());
             s.release();

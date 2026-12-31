@@ -2,7 +2,7 @@
 
 GX Glass делает панели Opera GX полупрозрачными и размывает фон за окном браузера. Через вкладки и адресную строку видны рабочий стол и другие окна. Сайты по умолчанию остаются непрозрачными.
 
-**[Скачать GX Glass v1.0 для Windows 11 x64](https://github.com/Andreyka015/GX-Glass/releases/download/v1.0/GX-Glass.exe)** · [Страница релиза](https://github.com/Andreyka015/GX-Glass/releases/tag/v1.0)
+**[Скачать GX Glass v1.1 для Windows 11 x64](https://github.com/Andreyka015/GX-Glass/releases/download/v1.1/GX-Glass.exe)** · [Страница релиза](https://github.com/Andreyka015/GX-Glass/releases/tag/v1.1)
 
 ## Быстрый старт
 
